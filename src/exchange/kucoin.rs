@@ -108,16 +108,14 @@ impl KucoinDataService {
             // Re-subscribe
             self.re_subscribe_all(&mut ws).await;
 
-            // Spawn ping task
-            let self_ping = self.clone();
-            let ping_handle = tokio::spawn(async move { self_ping.ping_loop().await });
-
             // Spawn monitor
             let self_mon = self.clone();
             let mon_handle = tokio::spawn(async move { self_mon.monitor_market_data().await });
 
             // Main receive + subscribe loop
-            let mut ping_counter = 0u64;
+            // Ping every 15s based on wall clock, not recv timeout count
+            let mut last_ping = tokio::time::Instant::now();
+            let ping_interval = Duration::from_secs(15);
             loop {
                 // Check new symbols
                 {
@@ -131,6 +129,17 @@ impl KucoinDataService {
                             self.do_subscribe(&mut ws, new).await;
                         }
                     }
+                }
+
+                // Send ping if interval elapsed (regardless of data flow)
+                if last_ping.elapsed() >= ping_interval {
+                    let ping = json!({
+                        "id": format!("{}", now_usec() / 1000),
+                        "type": "ping"
+                    });
+                    ws.send_json(&ping).await;
+                    last_ping = tokio::time::Instant::now();
+                    debug!("KuCoin ping sent");
                 }
 
                 match tokio::time::timeout(Duration::from_secs(1), ws.recv()).await {
@@ -157,16 +166,7 @@ impl KucoinDataService {
                         break;
                     }
                     Err(_) => {
-                        // Timeout - send ping if needed
-                        ping_counter += 1;
-                        if ping_counter >= 15 {
-                            let ping = json!({
-                                "id": format!("{}", now_usec() / 1000),
-                                "type": "ping"
-                            });
-                            ws.send_json(&ping).await;
-                            ping_counter = 0;
-                        }
+                        // recv timeout, just continue to check ping / new_symbols
                     }
                 }
 
@@ -176,19 +176,11 @@ impl KucoinDataService {
             }
 
             *self.connected.write().await = false;
-            ping_handle.abort();
             mon_handle.abort();
             ws.disconnect().await;
 
             warn!("KuCoin disconnected, reconnecting in 5s...");
             tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    }
-
-    async fn ping_loop(&self) {
-        // Handled inline in the main loop above
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     }
 
