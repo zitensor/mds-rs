@@ -312,18 +312,10 @@ impl KucoinDataService {
     }
 
     async fn monitor_market_data(&self) {
+        // Disabled: aggressive reconnect on cold symbols causes unnecessary full disconnects.
+        // Python version ran for years without this monitor. Ping-based keepalive is sufficient.
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let now = now_usec() / 1_000_000;
-            let md = self.last_symbol_md_time.read().await;
-            for (sym, last_time) in md.iter() {
-                let last_sec = *last_time / 1_000_000;
-                if now - last_sec > 10 {
-                    warn!("[{}] KuCoin no data for >10s, force reconnect", sym);
-                    *self.connected.write().await = false;
-                    return;
-                }
-            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
         }
     }
 }
