@@ -148,28 +148,27 @@ impl OkxDataService {
                 last_ping = std::time::Instant::now();
             }
 
-            // Try recv from both connections with a short timeout
-            tokio::select! {
-                msg = pub_ws.recv() => {
-                    match msg {
-                        Some(data) if data.is_null() => continue,
-                        Some(data) => {
-                            let ts = now_usec();
-                            let _ = data_tx.try_send((ts, data));
-                        }
-                        None => break,
-                    }
+            // 必须给 select 加超时：本循环完全由 recv 驱动，无人订阅时一条消息
+            // 都不会来，上面的 ping 分支就永远不执行，OKX 会按空闲断掉连接。
+            // 100ms 与新 symbol 的检查节奏一致。
+            let step = tokio::time::timeout(Duration::from_millis(100), async {
+                tokio::select! {
+                    msg = pub_ws.recv() => msg,
+                    msg = biz_ws.recv() => msg,
                 }
-                msg = biz_ws.recv() => {
-                    match msg {
-                        Some(data) if data.is_null() => continue,
-                        Some(data) => {
-                            let ts = now_usec();
-                            let _ = data_tx.try_send((ts, data));
-                        }
-                        None => break,
-                    }
+            })
+            .await;
+
+            match step {
+                // 超时：回到循环顶部检查新 symbol 与 ping
+                Err(_) => continue,
+                // 保活应答（纯文本 pong）或无法解析的帧，忽略
+                Ok(Some(data)) if data.is_null() => continue,
+                Ok(Some(data)) => {
+                    let ts = now_usec();
+                    let _ = data_tx.try_send((ts, data));
                 }
+                Ok(None) => break,
             }
         }
 
@@ -358,10 +357,16 @@ impl OkxDataService {
                 "low": arr[3],
                 "close": arr[4],
                 "volume": arr[5],
+                // liqLib 的 marketData.py:279-280 硬取 amount/count，缺 key 会
+                // KeyError 打挂消息循环。OKX 的 volCcyQuote 是计价币成交额，
+                // 语义等同 amount；OKX kline 不提供成交笔数，count 补 0 占位。
+                "amount": arr[7],
+                "count": 0,
                 "volCcy": arr[6],
                 "volCcyQuote": arr[7],
                 "confirm": arr[8],
                 "opentime": ts_ms * 1000,
+                // 微秒：消费端算 bar id 时会除两次 1000
                 "time": ts_ms * 1000,
                 "product": self.ctx.product,
             });

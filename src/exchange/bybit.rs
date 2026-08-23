@@ -16,6 +16,42 @@ use crate::config::{
 use crate::protocol::{CorrelationID, CorrelationIDSource, TickerData};
 use crate::ticker_aggregator::TickerEvent;
 
+/// 应用层保活间隔。Bybit 空闲连接约 60s 被服务端重置，官方要求 20s 一次 ping。
+const PING_INTERVAL_SECS: u64 = 20;
+
+/// 把 bybit v5 的一根 kline 转成 liqLib 消费端要求的形状。
+///
+/// 抽成独立函数是为了能被测试锁住契约：消费端
+/// (liqLib/client/marketData.py:269-285) 对 amount/count/time 是**硬取**，
+/// 少一个 key 就 KeyError 打挂整个 MDS 消息循环，而这类故障在 Pod 层面
+/// 完全看不出来（Running、零重启）。
+fn build_kline(item: &Value, freq: u64, product: &str) -> Value {
+    let start_ms = item
+        .get("start")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0);
+    let turnover = item.get("turnover").cloned().unwrap_or(Value::Null);
+    json!({
+        "freq": freq,
+        "open": item.get("open").cloned().unwrap_or(Value::Null),
+        "high": item.get("high").cloned().unwrap_or(Value::Null),
+        "low": item.get("low").cloned().unwrap_or(Value::Null),
+        "close": item.get("close").cloned().unwrap_or(Value::Null),
+        "volume": item.get("volume").cloned().unwrap_or(Value::Null),
+        // amount = 成交额（bybit 叫 turnover）；count = 成交笔数，
+        // bybit v5 的 kline 流不提供，补 0 占位。
+        "amount": turnover.clone(),
+        "count": 0,
+        "turnover": turnover,
+        "opentime": item.get("start").cloned().unwrap_or(Value::Null),
+        "closetime": item.get("end").cloned().unwrap_or(Value::Null),
+        // **微秒**：消费端算 bar id 时除两次 1000
+        // (参考 infrastructure/.../huobiContractDataWSS.py:330 `id * 1000000`)
+        "time": start_ms * 1000,
+        "product": product,
+    })
+}
+
 pub struct BybitDataService {
     ctx: Arc<ExchangeContext>,
     symbols: Arc<RwLock<Vec<String>>>,
@@ -103,7 +139,19 @@ impl BybitDataService {
             }
         });
 
+        // Bybit 会重置空闲约 60s 的连接（实测 "Connection reset without closing
+        // handshake"），官方要求 20s 一次 {"op":"ping"}。OKX 分支已有保活
+        // (okx.rs:144)，这里漏了 —— 表现为每分钟断一次重连，重连期间行情整段丢失。
+        let mut last_ping = std::time::Instant::now();
+
         loop {
+            if last_ping.elapsed() > Duration::from_secs(PING_INTERVAL_SECS) {
+                if !ws.send_json(&json!({"op": "ping"})).await {
+                    break;
+                }
+                last_ping = std::time::Instant::now();
+            }
+
             // Check for new symbols to subscribe
             {
                 let mut ns = self.new_symbols.write().await;
@@ -300,19 +348,8 @@ impl BybitDataService {
         };
 
         for item in data_arr {
-            let kline = json!({
-                "freq": freq,
-                "open": item.get("open").cloned().unwrap_or(Value::Null),
-                "high": item.get("high").cloned().unwrap_or(Value::Null),
-                "low": item.get("low").cloned().unwrap_or(Value::Null),
-                "close": item.get("close").cloned().unwrap_or(Value::Null),
-                "volume": item.get("volume").cloned().unwrap_or(Value::Null),
-                "turnover": item.get("turnover").cloned().unwrap_or(Value::Null),
-                "opentime": item.get("start").cloned().unwrap_or(Value::Null),
-                "closetime": item.get("end").cloned().unwrap_or(Value::Null),
-                "time": item.get("start").cloned().unwrap_or(Value::Null),
-                "product": self.ctx.product,
-            });
+            // 字段名与单位对齐 liqLib 的消费端（见 build_kline 的注释）
+            let kline = build_kline(item, freq, self.ctx.product.as_str());
 
             let ts_val = raw.get("ts").cloned().unwrap_or(json!(0));
             let cid = CorrelationID::with_timestamp(CorrelationIDSource::Kline, timestamp);
@@ -346,4 +383,75 @@ fn now_usec() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_micros() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// bybit v5 kline 流的真实样本（实测抓包）
+    fn sample() -> Value {
+        json!({
+            "start": 1786936620000i64,
+            "end": 1786936679999i64,
+            "interval": "1",
+            "open": "63363",
+            "close": "63369.8",
+            "high": "63369.9",
+            "low": "63356.9",
+            "volume": "9.747",
+            "turnover": "617589.4395",
+            "confirm": false,
+            "timestamp": 1786936650219i64
+        })
+    }
+
+    /// liqLib 的 marketData.py:269-285 对这些 key 是**硬取**，
+    /// 少一个就 KeyError 打挂整个 MDS 消息循环（Pod 仍显示 Running）。
+    #[test]
+    fn kline_has_all_keys_liqlib_requires() {
+        let k = build_kline(&sample(), 60, "linear");
+        for key in ["freq", "time", "open", "high", "low", "close",
+                    "volume", "amount", "count"] {
+            assert!(k.get(key).is_some(), "缺少 liqLib 必需的 key: {key}");
+        }
+    }
+
+    /// 消费端 `id = time/1000/1000` 期望微秒；发毫秒会让 bar id 差 1000 倍，
+    /// K 线索引全错（策略启动时会 exit("Kline Data Problem")）。
+    #[test]
+    fn kline_time_is_microseconds() {
+        let k = build_kline(&sample(), 60, "linear");
+        assert_eq!(k["time"], json!(1786936620000000i64));
+        // 反推 bar id 必须回到原始秒级时间戳
+        let id = k["time"].as_i64().unwrap() / 1000 / 1000;
+        assert_eq!(id, 1786936620);
+    }
+
+    /// amount 是成交额，bybit 的字段名叫 turnover。
+    #[test]
+    fn amount_maps_to_turnover() {
+        let k = build_kline(&sample(), 60, "linear");
+        assert_eq!(k["amount"], json!("617589.4395"));
+        assert_eq!(k["volume"], json!("9.747"));
+    }
+
+    /// count 必须存在且可被 float() 解析 —— 消费端做 float(msg['kline']['count'])。
+    #[test]
+    fn count_is_numeric_placeholder() {
+        let k = build_kline(&sample(), 60, "linear");
+        assert!(k["count"].is_number(), "count 必须是数字, 得到 {}", k["count"]);
+    }
+
+    /// start 有时是字符串。解析失败不能让 time 变成 null（消费端会 TypeError）。
+    #[test]
+    fn handles_string_start_and_missing_fields() {
+        let k = build_kline(&json!({"start": "1786936620000"}), 60, "linear");
+        assert_eq!(k["time"], json!(1786936620000000i64));
+
+        // 全空也必须产出完整的 key 集合，且 time 是数字
+        let empty = build_kline(&json!({}), 60, "linear");
+        assert_eq!(empty["time"], json!(0));
+        assert!(empty["count"].is_number());
+    }
 }
