@@ -22,6 +22,11 @@ use crate::server::WsServer;
 use crate::subscription::SubscriptionManager;
 use crate::ticker_aggregator::{create_ticker_channel, TickerAggregator};
 
+/// 内部标记：symbol 已在订阅中，只需给新订阅者补推一次当前全量深度。
+/// 用前缀复用现有的 new_symbol 通道，避免为此单独加一条链路。
+/// 前缀含空格，不可能与真实 symbol 冲突。
+const RESEND_DEPTH_PREFIX: &str = "@resend depth@";
+
 #[derive(Parser, Debug)]
 #[command(name = "mds-rs", about = "Market Data Service (Rust)")]
 struct Args {
@@ -161,11 +166,18 @@ async fn handle_client_message(
 
     let normalized = request.normalize();
     let symbol = normalized.symbol.clone();
+    let wants_book = normalized.order_book;
     let is_first = sub_mgr.apply_for_resource(&msg.connection_id, normalized).await;
 
     if is_first {
         info!("First subscriber for {}, subscribing on exchange", symbol);
         let _ = new_symbol_tx.send(symbol);
+    } else if wants_book {
+        // symbol 已在订阅中，交易所侧不会再推快照。
+        // 对齐 binanceDataWSS.py:479-485：立即把当前全量深度推给新订阅者，
+        // 否则它只能收到 DIFF，永远拿不到基准盘口。
+        info!("Existing symbol {}, resending current depth to new subscriber", symbol);
+        let _ = new_symbol_tx.send(format!("{}{}", RESEND_DEPTH_PREFIX, symbol));
     }
 }
 
@@ -190,7 +202,11 @@ async fn start_exchange_service(
             let svc_clone = svc.clone();
             tokio::spawn(async move {
                 while let Some(sym) = new_symbol_rx.recv().await {
-                    svc_clone.subscribe_symbols(vec![sym]).await;
+                    match sym.strip_prefix(RESEND_DEPTH_PREFIX) {
+                        // 已订阅 symbol 的新订阅者：补推一次当前全量深度
+                        Some(existing) => svc_clone.resend_depth(existing).await,
+                        None => svc_clone.subscribe_symbols(vec![sym]).await,
+                    }
                 }
             });
             svc.start().await;
@@ -203,6 +219,10 @@ async fn start_exchange_service(
             let svc_clone = svc.clone();
             tokio::spawn(async move {
                 while let Some(sym) = new_symbol_rx.recv().await {
+                    // 其他交易所暂未实现补推深度，跳过该标记避免订阅到伪 symbol
+                    if sym.starts_with(RESEND_DEPTH_PREFIX) {
+                        continue;
+                    }
                     svc_clone.subscribe_symbols(vec![sym]).await;
                 }
             });
@@ -216,6 +236,10 @@ async fn start_exchange_service(
             let svc_clone = svc.clone();
             tokio::spawn(async move {
                 while let Some(sym) = new_symbol_rx.recv().await {
+                    // 其他交易所暂未实现补推深度，跳过该标记避免订阅到伪 symbol
+                    if sym.starts_with(RESEND_DEPTH_PREFIX) {
+                        continue;
+                    }
                     svc_clone.subscribe_symbols(vec![sym]).await;
                 }
             });
@@ -229,6 +253,10 @@ async fn start_exchange_service(
             let svc_clone = svc.clone();
             tokio::spawn(async move {
                 while let Some(sym) = new_symbol_rx.recv().await {
+                    // 其他交易所暂未实现补推深度，跳过该标记避免订阅到伪 symbol
+                    if sym.starts_with(RESEND_DEPTH_PREFIX) {
+                        continue;
+                    }
                     svc_clone.subscribe_symbols(vec![sym]).await;
                 }
             });
@@ -242,6 +270,10 @@ async fn start_exchange_service(
             let svc_clone = svc.clone();
             tokio::spawn(async move {
                 while let Some(sym) = new_symbol_rx.recv().await {
+                    // 其他交易所暂未实现补推深度，跳过该标记避免订阅到伪 symbol
+                    if sym.starts_with(RESEND_DEPTH_PREFIX) {
+                        continue;
+                    }
                     svc_clone.subscribe_symbols(vec![sym]).await;
                 }
             });

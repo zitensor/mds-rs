@@ -1,3 +1,3 @@
 pub mod sorted_book;
 
-pub use sorted_book::BinanceOrderBook;
+pub use sorted_book::{BinanceOrderBook, BufferedApply};
