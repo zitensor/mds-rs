@@ -1,0 +1,195 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mds-sim-okx-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: okx-spot-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mds-rs
+      app.kubernetes.io/instance: okx-spot-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mds-rs
+        app.kubernetes.io/instance: okx-spot-sim
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mds
+          image: 10.7.0.10:30500/mds-rs:v0.3.0-e2c9ab1
+          imagePullPolicy: IfNotPresent
+          args:
+            - -e
+            - okex
+            - -p
+            - "6001"
+            - -t
+            - spot
+            - --sim
+            - -l
+            - /tmp/mds/okx-spot-6001.log
+          ports:
+            - name: mds
+              containerPort: 6001
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 6001
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 6001
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6001
+            periodSeconds: 20
+            failureThreshold: 3
+          volumeMounts:
+            - name: logs
+              mountPath: /tmp/mds
+      volumes:
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mds-sim-okx-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: okx-spot-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: okx-spot-sim
+  ports:
+    - name: mds
+      port: 6001
+      targetPort: 6001
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mds-sim-okx-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: okx-swap-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mds-rs
+      app.kubernetes.io/instance: okx-swap-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mds-rs
+        app.kubernetes.io/instance: okx-swap-sim
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mds
+          image: 10.7.0.10:30500/mds-rs:v0.3.0-e2c9ab1
+          imagePullPolicy: IfNotPresent
+          args:
+            - -e
+            - okex
+            - -p
+            - "6001"
+            - -t
+            - swap
+            - --sim
+            - -l
+            - /tmp/mds/okx-swap-6001.log
+          ports:
+            - name: mds
+              containerPort: 6001
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 6001
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 6001
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6001
+            periodSeconds: 20
+            failureThreshold: 3
+          volumeMounts:
+            - name: logs
+              mountPath: /tmp/mds
+      volumes:
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mds-sim-okx-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: okx-swap-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: okx-swap-sim
+  ports:
+    - name: mds
+      port: 6001
+      targetPort: 6001
+      protocol: TCP
