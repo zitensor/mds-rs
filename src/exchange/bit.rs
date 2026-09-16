@@ -62,6 +62,7 @@ impl BitDataService {
                 continue;
             }
             *self.connected.write().await = true;
+            self.ctx.metrics.set_exchange_connected(true);
 
             self.re_subscribe_all(&mut ws).await;
 
@@ -98,6 +99,7 @@ impl BitDataService {
             }
 
             *self.connected.write().await = false;
+            self.ctx.metrics.set_exchange_connected(false);
             mon_handle.abort();
             ws.disconnect().await;
 
@@ -274,6 +276,7 @@ impl BitDataService {
                 if now - last_sec > 10 {
                     warn!("[{}] Bit.com no data for >10s, force reconnect", sym);
                     *self.connected.write().await = false;
+                    self.ctx.metrics.set_exchange_connected(false);
                     return;
                 }
             }

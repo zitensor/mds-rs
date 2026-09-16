@@ -104,6 +104,7 @@ impl KucoinDataService {
             }
 
             *self.connected.write().await = true;
+            self.ctx.metrics.set_exchange_connected(true);
 
             // Re-subscribe
             self.re_subscribe_all(&mut ws).await;
@@ -176,6 +177,7 @@ impl KucoinDataService {
             }
 
             *self.connected.write().await = false;
+            self.ctx.metrics.set_exchange_connected(false);
             mon_handle.abort();
             ws.disconnect().await;
 

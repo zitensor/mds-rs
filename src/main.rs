@@ -3,6 +3,7 @@
 mod config;
 mod exchange;
 mod orderbook;
+mod metrics;
 mod protocol;
 mod server;
 mod subscription;
@@ -19,6 +20,7 @@ use crate::config::SUPPORTED_EXCHANGES;
 use crate::exchange::ExchangeContext;
 use crate::server::ws_server::ClientMessage;
 use crate::server::WsServer;
+use crate::metrics::ServiceMetrics;
 use crate::subscription::SubscriptionManager;
 use crate::ticker_aggregator::{create_ticker_channel, TickerAggregator};
 
@@ -98,11 +100,12 @@ async fn main() {
     let (new_symbol_tx, new_symbol_rx) = mpsc::unbounded_channel::<String>();
 
     // Create WS server
-    let ws_server = WsServer::new(msg_tx, close_tx);
+    let metrics = Arc::new(ServiceMetrics::default());
+    let ws_server = WsServer::new_with_metrics(msg_tx, close_tx, metrics.clone());
     let sub_mgr = SubscriptionManager::new(ws_server.clone());
 
     // Start ticker aggregator
-    let agg = TickerAggregator::new(ticker_rx, sub_mgr.clone());
+    let agg = TickerAggregator::new(ticker_rx, sub_mgr.clone(), metrics.clone());
     tokio::spawn(async move { agg.run().await });
 
     // Create exchange context
@@ -111,6 +114,7 @@ async fn main() {
         ticker_tx,
         product: product_type.clone(),
         simulated,
+        metrics,
     };
 
     // Start exchange service

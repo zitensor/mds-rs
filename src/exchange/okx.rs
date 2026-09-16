@@ -76,6 +76,7 @@ impl OkxDataService {
             }
 
             *self.connected.write().await = true;
+            self.ctx.metrics.set_exchange_connected(true);
             info!("OKX connected (public + business)");
 
             self.re_subscribe_all(&mut pub_ws, &mut biz_ws).await;
@@ -100,6 +101,7 @@ impl OkxDataService {
             self.receive_loop(&mut pub_ws, &mut biz_ws).await;
 
             *self.connected.write().await = false;
+            self.ctx.metrics.set_exchange_connected(false);
             sub_handle.abort();
             mon_handle.abort();
             ping_handle.abort();
@@ -391,6 +393,7 @@ impl OkxDataService {
                 if now - last_sec > 10 {
                     warn!("[OKX][{}] No data for >10s, force reconnect", sym);
                     *self.connected.write().await = false;
+                    self.ctx.metrics.set_exchange_connected(false);
                     return;
                 }
             }

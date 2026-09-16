@@ -18,6 +18,9 @@ cargo build --release
 
 产物: `target/release/mds-rs` (约 6MB 单二进制)
 
+`GET /status` 提供交易所行情 WebSocket、策略连接数与最近行情时间。指标使用原子变量
+更新，不扫描订单簿，也不会由监控请求触发交易所 API。
+
 ## 使用
 
 ```bash

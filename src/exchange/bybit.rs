@@ -108,6 +108,7 @@ impl BybitDataService {
             }
 
             *self.connected.write().await = true;
+            self.ctx.metrics.set_exchange_connected(true);
             info!("Bybit connected to {}", self.wss_url);
 
             self.re_subscribe_all().await;
@@ -121,6 +122,7 @@ impl BybitDataService {
             self.receive_loop(&mut ws).await;
 
             *self.connected.write().await = false;
+            self.ctx.metrics.set_exchange_connected(false);
             sub_handle.abort();
             mon_handle.abort();
 
@@ -371,6 +373,7 @@ impl BybitDataService {
                 if now - last_sec > 10 {
                     warn!("[Bybit][{}] No data for >10s, force reconnect", sym);
                     *self.connected.write().await = false;
+                    self.ctx.metrics.set_exchange_connected(false);
                     return;
                 }
             }
@@ -388,6 +391,16 @@ fn now_usec() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_trading_uses_mainnet_public_streams() {
+        // Bybit Demo Trading has no separate public WebSocket; its official
+        // public market data source is the mainnet stream.
+        assert_eq!(SIMULATED_WSS_API_BYBIT_SPOT, WSS_API_BYBIT_SPOT);
+        assert_eq!(SIMULATED_WSS_API_BYBIT_LINEAR, WSS_API_BYBIT_LINEAR);
+        assert_eq!(SIMULATED_WSS_API_BYBIT_INVERSE, WSS_API_BYBIT_INVERSE);
+        assert!(!SIMULATED_WSS_API_BYBIT_LINEAR.contains("testnet"));
+    }
 
     /// bybit v5 kline 流的真实样本（实测抓包）
     fn sample() -> Value {

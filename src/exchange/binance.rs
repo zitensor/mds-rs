@@ -126,6 +126,7 @@ impl BinanceDataService {
                 continue;
             }
             *self.connected.write().await = true;
+            self.ctx.metrics.set_exchange_connected(true);
 
             // Re-subscribe
             self.re_subscribe_all().await;
@@ -141,6 +142,7 @@ impl BinanceDataService {
             self.receive_loop(&mut ws, stale_rx).await;
 
             *self.connected.write().await = false;
+            self.ctx.metrics.set_exchange_connected(false);
             mon_handle.abort();
             ws.disconnect().await;
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -6,6 +7,7 @@ use tracing::debug;
 
 use crate::protocol::{CorrelationID, TickerData};
 use crate::subscription::SubscriptionManager;
+use crate::metrics::ServiceMetrics;
 
 #[derive(Debug, Clone)]
 pub struct TickerEvent {
@@ -21,14 +23,16 @@ pub struct TickerEvent {
 pub struct TickerAggregator {
     rx: mpsc::UnboundedReceiver<TickerEvent>,
     sub_mgr: SubscriptionManager,
+    metrics: Arc<ServiceMetrics>,
 }
 
 impl TickerAggregator {
     pub fn new(
         rx: mpsc::UnboundedReceiver<TickerEvent>,
         sub_mgr: SubscriptionManager,
+        metrics: Arc<ServiceMetrics>,
     ) -> Self {
-        Self { rx, sub_mgr }
+        Self { rx, sub_mgr, metrics }
     }
 
     pub async fn run(mut self) {
@@ -38,6 +42,7 @@ impl TickerAggregator {
                 Some(e) => e,
                 None => return,
             };
+            self.metrics.mark_exchange_event();
 
             let mut params_dict: HashMap<String, TickerEvent> = HashMap::new();
             params_dict.insert(first.symbol.clone(), first);

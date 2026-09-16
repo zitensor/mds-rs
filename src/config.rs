@@ -8,7 +8,7 @@ pub const REST_API_SPOT_BINANCE: &str = "https://api.binance.com";
 pub const REST_API_SWAP_BINANCE: &str = "https://fapi.binance.com";
 pub const REST_API_FUT_BINANCE: &str = "https://dapi.binance.com";
 
-pub const SIMULATED_WSS_API_SPOT_BINANCE: &str = "wss://testnet.binance.vision/ws";
+pub const SIMULATED_WSS_API_SPOT_BINANCE: &str = "wss://stream.testnet.binance.vision";
 pub const SIMULATED_WSS_API_UM_BINANCE: &str = "wss://stream.binancefuture.com";
 pub const SIMULATED_WSS_API_CM_BINANCE: &str = "wss://dstream.binancefuture.com";
 pub const SIMULATED_REST_API_SPOT_BINANCE: &str = "https://testnet.binance.vision";
@@ -24,11 +24,14 @@ pub const SIMULATED_WSS_API_OKEX_KLINE: &str = "wss://wspap.okx.com:8443/ws/v5/b
 pub const WSS_API_BYBIT_SPOT: &str = "wss://stream.bybit.com/v5/public/spot";
 pub const WSS_API_BYBIT_LINEAR: &str = "wss://stream.bybit.com/v5/public/linear";
 pub const WSS_API_BYBIT_INVERSE: &str = "wss://stream.bybit.com/v5/public/inverse";
-pub const SIMULATED_WSS_API_BYBIT_SPOT: &str = "wss://stream-testnet.bybit.com/v5/public/spot";
-pub const SIMULATED_WSS_API_BYBIT_LINEAR: &str = "wss://stream-testnet.bybit.com/v5/public/linear";
-pub const SIMULATED_WSS_API_BYBIT_INVERSE: &str = "wss://stream-testnet.bybit.com/v5/public/inverse";
+// Bybit Demo Trading only exposes a private stream on stream-demo.bybit.com.
+// Its public market data is explicitly the mainnet stream, so simulated MDS
+// must not use the separate Testnet market.
+pub const SIMULATED_WSS_API_BYBIT_SPOT: &str = WSS_API_BYBIT_SPOT;
+pub const SIMULATED_WSS_API_BYBIT_LINEAR: &str = WSS_API_BYBIT_LINEAR;
+pub const SIMULATED_WSS_API_BYBIT_INVERSE: &str = WSS_API_BYBIT_INVERSE;
 pub const REST_API_BYBIT: &str = "https://api.bybit.com";
-pub const SIMULATED_REST_API_BYBIT: &str = "https://api-testnet.bybit.com";
+pub const SIMULATED_REST_API_BYBIT: &str = "https://api-demo.bybit.com";
 
 // KuCoin
 pub const REST_API_FUT_KUCOIN: &str = "https://api-futures.kucoin.com";

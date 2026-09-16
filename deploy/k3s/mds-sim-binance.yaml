@@ -1,0 +1,195 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mds-sim-bn-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: bn-swap-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mds-rs
+      app.kubernetes.io/instance: bn-swap-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mds-rs
+        app.kubernetes.io/instance: bn-swap-sim
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mds
+          image: 10.7.0.10:30500/mds-rs:v0.3.0-e2c9ab1
+          imagePullPolicy: IfNotPresent
+          args:
+            - -e
+            - binance
+            - -p
+            - "6201"
+            - -t
+            - swap
+            - --sim
+            - -l
+            - /tmp/mds/binance-swap-6201.log
+          ports:
+            - name: mds
+              containerPort: 6201
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 6201
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 6201
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6201
+            periodSeconds: 20
+            failureThreshold: 3
+          volumeMounts:
+            - name: logs
+              mountPath: /tmp/mds
+      volumes:
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mds-sim-bn-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: bn-swap-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: bn-swap-sim
+  ports:
+    - name: mds
+      port: 6201
+      targetPort: 6201
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mds-sim-bn-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: bn-spot-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mds-rs
+      app.kubernetes.io/instance: bn-spot-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mds-rs
+        app.kubernetes.io/instance: bn-spot-sim
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mds
+          image: 10.7.0.10:30500/mds-rs:v0.3.0-binance-spot-url2-20260903
+          imagePullPolicy: IfNotPresent
+          args:
+            - -e
+            - binance
+            - -p
+            - "6202"
+            - -t
+            - spot
+            - --sim
+            - -l
+            - /tmp/mds/binance-spot-6202.log
+          ports:
+            - name: mds
+              containerPort: 6202
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 6202
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 6202
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6202
+            periodSeconds: 20
+            failureThreshold: 3
+          volumeMounts:
+            - name: logs
+              mountPath: /tmp/mds
+      volumes:
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mds-sim-bn-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: bn-spot-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mds-rs
+    app.kubernetes.io/instance: bn-spot-sim
+  ports:
+    - name: mds
+      port: 6202
+      targetPort: 6202
+      protocol: TCP
