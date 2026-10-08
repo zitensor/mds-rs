@@ -125,6 +125,7 @@ impl BybitDataService {
             self.ctx.metrics.set_exchange_connected(false);
             sub_handle.abort();
             mon_handle.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(3), ws.disconnect()).await;
 
             warn!("Bybit disconnected, reconnecting in 5s...");
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -147,6 +148,12 @@ impl BybitDataService {
         let mut last_ping = std::time::Instant::now();
 
         loop {
+            // The stale-data monitor requests a reconnect by clearing this flag.
+            // Leave the socket loop as well, otherwise existing quotes keep flowing
+            // while all new subscriptions remain blocked indefinitely.
+            if !*self.connected.read().await {
+                break;
+            }
             if last_ping.elapsed() > Duration::from_secs(PING_INTERVAL_SECS) {
                 if !ws.send_json(&json!({"op": "ping"})).await {
                     break;
@@ -163,7 +170,9 @@ impl BybitDataService {
                         ns.drain(..).filter(|s| !syms.contains(s)).collect()
                     };
                     if !new.is_empty() {
-                        self.do_subscribe(ws, new).await;
+                        if !self.do_subscribe(ws, new).await {
+                            break;
+                        }
                     }
                 }
             }
@@ -185,7 +194,7 @@ impl BybitDataService {
         proc_handle.abort();
     }
 
-    async fn do_subscribe(&self, ws: &mut BaseWebsocketClient, new_symbols: Vec<String>) {
+    async fn do_subscribe(&self, ws: &mut BaseWebsocketClient, new_symbols: Vec<String>) -> bool {
         let mut channels = Vec::new();
 
         for symbol in &new_symbols {
@@ -209,9 +218,12 @@ impl BybitDataService {
                 "req_id": *rid,
             });
             info!("Bybit subscribing batch: {:?}", batch);
-            ws.send_json(&msg).await;
+            if !ws.send_json(&msg).await {
+                return false;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        true
     }
 
     async fn re_subscribe_all(&self) {
@@ -391,6 +403,94 @@ fn now_usec() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_service() -> (BybitDataService, mpsc::UnboundedReceiver<TickerEvent>) {
+        let (message_tx, _) = mpsc::unbounded_channel();
+        let (close_tx, _) = mpsc::unbounded_channel();
+        let (ticker_tx, ticker_rx) = mpsc::unbounded_channel();
+        let ctx = ExchangeContext {
+            sub_mgr: crate::subscription::SubscriptionManager::new(
+                crate::server::WsServer::new(message_tx, close_tx),
+            ),
+            ticker_tx,
+            product: "linear".into(),
+            simulated: false,
+            metrics: Arc::new(crate::metrics::ServiceMetrics::default()),
+        };
+        (BybitDataService::new(ctx), ticker_rx)
+    }
+
+    #[tokio::test]
+    async fn stale_data_reconnects_and_replays_pending_subscriptions() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for round in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(socket).await.unwrap();
+                while let Some(Ok(message)) = ws.next().await {
+                    match message {
+                        Message::Text(text) => {
+                            let payload: Value = serde_json::from_str(&text).unwrap();
+                            if payload["op"] != "subscribe" { continue; }
+                            events_tx.send((round, payload)).unwrap();
+                            if round == 1 {
+                                ws.send(Message::Text(json!({
+                                    "topic": "orderbook.1.AAVEUSDT",
+                                    "ts": 1,
+                                    "data": {"b": [["175.8", "1"]], "a": [["175.9", "2"]], "u": 1}
+                                }).to_string())).await.unwrap();
+                            }
+                        }
+                        Message::Close(_) => {
+                            let _ = ws.flush().await;
+                            events_tx.send((round, Value::Null)).unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let (mut service, mut ticker_rx) = test_service();
+        service.wss_url = url;
+        let service = Arc::new(service);
+        service.subscribe_symbols(vec!["ADAUSDT".into()]).await;
+        let runner = tokio::spawn(service.clone().run_connection_loop());
+        let outcome = tokio::time::timeout(Duration::from_secs(18), async {
+            let (round, initial) = events_rx.recv().await.unwrap();
+            assert_eq!(round, 0);
+            assert!(initial["args"].as_array().unwrap().contains(&json!("orderbook.1.ADAUSDT")));
+            // Reproduce the monitor firing while the WebSocket remains healthy.
+            service.last_symbol_md_time.write().await.insert("ADAUSDT".into(), now_usec() - 20_000_000);
+            let (_, closed) = events_rx.recv().await.unwrap();
+            assert!(closed.is_null(), "stale monitor must close the actual socket");
+            service.subscribe_symbols(vec!["AAVEUSDT".into()]).await;
+            let (round, replay) = events_rx.recv().await.unwrap();
+            assert_eq!(round, 1);
+            let args = replay["args"].as_array().unwrap();
+            assert!(args.contains(&json!("orderbook.1.ADAUSDT")));
+            assert!(args.contains(&json!("orderbook.1.AAVEUSDT")));
+            assert_eq!(ticker_rx.recv().await.unwrap().symbol, "AAVEUSDT");
+            assert!(service.ctx.metrics.snapshot(0).exchange_connected);
+        }).await;
+        runner.abort();
+        server.abort();
+        assert!(outcome.is_ok(), "stale connection never recovered");
+    }
+
+    #[tokio::test]
+    async fn failed_subscription_is_retained_for_reconnect() {
+        let (service, _) = test_service();
+        let mut ws = BaseWebsocketClient::new("ws://127.0.0.1:1", false, 1);
+        assert!(!service.do_subscribe(&mut ws, vec!["AAVEUSDT".into()]).await);
+        service.re_subscribe_all().await;
+        assert_eq!(*service.new_symbols.read().await, vec!["AAVEUSDT".to_string()]);
+    }
 
     #[test]
     fn demo_trading_uses_mainnet_public_streams() {
