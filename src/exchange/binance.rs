@@ -60,6 +60,18 @@ impl BinanceDataService {
             }
         };
 
+        // [mds-test] 测试用接入点覆盖：两个环境变量都不设置时，行为与上游完全一致。
+        //   MDS_BINANCE_WSS_URL   WS 基地址（不含 /ws/...），例如 wss://fstream.binance.com/market
+        //   MDS_BINANCE_REST_URL  REST 基地址，例如 https://data-api.binance.vision
+        let wss_url = match std::env::var("MDS_BINANCE_WSS_URL") {
+            Ok(base) if !base.is_empty() => format!("{}/ws/binance_md", base.trim_end_matches('/')),
+            _ => wss_url,
+        };
+        let rest_url = match std::env::var("MDS_BINANCE_REST_URL") {
+            Ok(base) if !base.is_empty() => base.trim_end_matches('/').to_string(),
+            _ => rest_url,
+        };
+
         Self {
             ctx: Arc::new(ctx),
             symbols: Arc::new(RwLock::new(Vec::new())),
