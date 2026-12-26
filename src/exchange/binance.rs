@@ -11,6 +11,7 @@ use super::ExchangeContext;
 use crate::config::*;
 use crate::orderbook::BinanceOrderBook;
 use crate::protocol::{CorrelationID, CorrelationIDSource, TickerData, TradeEntry};
+use crate::subscription::{DepthNeed, FullDepth};
 use crate::ticker_aggregator::TickerEvent;
 
 pub struct BinanceDataService {
@@ -391,23 +392,28 @@ impl BinanceDataService {
                 .correlation_id
                 .clone()
                 .unwrap_or_else(|| CorrelationID::new(CorrelationIDSource::BookDiff));
-            let (full_bids, full_asks) = book.get_depth(None);
-            (bids_diff, asks_diff, cid, full_bids, full_asks)
+            // 全量深度只在有订阅者要的时候才算，且只算到它们要的最大档数。
+            // 在更新之后查需求：此后才加入的订阅者，补推的基准盘口已含这次更新。
+            let demand = self.ctx.sub_mgr.depth_demand(sym).await;
+            let full = full_depth_of(book, demand.for_trade());
+            (bids_diff, asks_diff, cid, demand.snapshot, full)
         };
 
-        let (bids_diff, asks_diff, cid, full_bids, full_asks) = payload;
+        let (bids_diff, asks_diff, cid, wants_snapshot, full) = payload;
         // Python 走的是 on_snapshot_diff（orderbook_snapshot 订阅者）
-        self.ctx
-            .sub_mgr
-            .on_snapshot_diff(
-                sym,
-                full_bids.clone(),
-                full_asks.clone(),
-                cid.clone(),
-                exch_ts.clone(),
-                Value::Null,
-            )
-            .await;
+        if let Some(fd) = full.as_ref().filter(|_| wants_snapshot) {
+            self.ctx
+                .sub_mgr
+                .on_snapshot_diff(
+                    sym,
+                    fd.bids.clone(),
+                    fd.asks.clone(),
+                    cid.clone(),
+                    exch_ts.clone(),
+                    Value::Null,
+                )
+                .await;
+        }
         // 同时把 diff 推给常规 DIFF/DEPTH 订阅者
         self.ctx
             .sub_mgr
@@ -418,7 +424,7 @@ impl BinanceDataService {
                 cid,
                 exch_ts,
                 Value::Null,
-                Some((full_bids, full_asks)),
+                full,
             )
             .await;
     }
@@ -461,7 +467,7 @@ impl BinanceDataService {
                 bids_diff: Vec<Vec<String>>,
                 asks_diff: Vec<Vec<String>>,
                 cid: CorrelationID,
-                full_depth: Option<(Value, Value)>,
+                full_depth: Option<FullDepth>,
             },
         }
 
@@ -519,7 +525,8 @@ impl BinanceDataService {
                     .correlation_id
                     .clone()
                     .unwrap_or_else(|| CorrelationID::new(CorrelationIDSource::BookDiff));
-                let full_depth = Some(book.get_depth(None));
+                let need = self.ctx.sub_mgr.depth_demand(sym).await.depth;
+                let full_depth = full_depth_of(book, need);
                 Action::Normal {
                     bids_diff,
                     asks_diff,
@@ -550,9 +557,10 @@ impl BinanceDataService {
                 for a in applied {
                     let bids_val = serde_json::to_value(&a.bids_diff).unwrap();
                     let asks_val = serde_json::to_value(&a.asks_diff).unwrap();
+                    let need = self.ctx.sub_mgr.depth_demand(sym).await.depth;
                     let full_depth = {
                         let books = self.books.read().await;
-                        books.get(sym).map(|b| b.get_depth(None))
+                        books.get(sym).and_then(|b| full_depth_of(b, need))
                     };
                     self.ctx
                         .sub_mgr
@@ -742,9 +750,10 @@ async fn fetch_and_apply_snapshot(
 
     // 再把回放出来的增量按序推出去
     for r in replayed {
+        let need = sub_mgr.depth_demand(symbol).await.depth;
         let full_depth = {
             let books = books.read().await;
-            books.get(symbol).map(|bk| bk.get_depth(None))
+            books.get(symbol).and_then(|bk| full_depth_of(bk, need))
         };
         sub_mgr
             .on_book_diff(
@@ -758,6 +767,17 @@ async fn fetch_and_apply_snapshot(
             )
             .await;
     }
+}
+
+/// 按订阅者的需求生成全量盘口；没人要就不生成。
+fn full_depth_of(book: &BinanceOrderBook, need: DepthNeed) -> Option<FullDepth> {
+    let levels = match need {
+        DepthNeed::Nothing => return None,
+        DepthNeed::Top(n) => Some(n),
+        DepthNeed::Full => None,
+    };
+    let (bids, asks) = book.get_depth(levels);
+    Some(FullDepth { bids, asks, levels })
 }
 
 fn json_levels(arr: &[Value]) -> Vec<Vec<String>> {
