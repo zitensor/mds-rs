@@ -25,6 +25,8 @@ pub struct BinanceDataService {
     depth_prevu: Arc<RwLock<HashMap<String, u64>>>,
     wss_url: String,
     rest_url: String,
+    /// false 时不订阅 depth 流：不拉快照、不维护订单簿，orderBook 类订阅收不到数据
+    depth_enabled: bool,
 }
 
 impl BinanceDataService {
@@ -73,6 +75,12 @@ impl BinanceDataService {
             _ => rest_url,
         };
 
+        // [mds-test] MDS_DISABLE_DEPTH=1：只要成交和盘口时关掉订单簿。不设置时行为不变。
+        let depth_enabled = !env_flag("MDS_DISABLE_DEPTH");
+        if !depth_enabled {
+            warn!("MDS_DISABLE_DEPTH is set: depth streams are not subscribed, orderBook subscriptions will receive no data");
+        }
+
         Self {
             ctx: Arc::new(ctx),
             symbols: Arc::new(RwLock::new(Vec::new())),
@@ -84,6 +92,7 @@ impl BinanceDataService {
             depth_prevu: Arc::new(RwLock::new(HashMap::new())),
             wss_url,
             rest_url,
+            depth_enabled,
         }
     }
 
@@ -234,7 +243,9 @@ impl BinanceDataService {
             if product == "futures" {
                 channels.push(format!("{}@ticker", sym_lower));
             }
-            channels.push(format!("{}@depth@100ms", sym_lower));
+            if self.depth_enabled {
+                channels.push(format!("{}@depth@100ms", sym_lower));
+            }
             channels.push(format!("{}@bookTicker", sym_lower));
             channels.push(format!("{}@kline_1m", sym_lower));
 
@@ -656,9 +667,7 @@ impl BinanceDataService {
             let now_sec = now_usec() / 1_000_000;
             let stale = {
                 let md = self.last_symbol_md_time.read().await;
-                md.iter()
-                    .find(|(_, last)| now_sec - (**last / 1_000_000) > 10)
-                    .map(|(sym, last)| (sym.clone(), now_sec - (*last / 1_000_000)))
+                find_stale(&md, now_sec, self.depth_enabled)
             };
             if let Some((sym, gap)) = stale {
                 warn!("[{}] no market data for more than [{}] seconds, reconnect", sym, gap);
@@ -667,6 +676,24 @@ impl BinanceDataService {
             }
         }
     }
+}
+
+/// 断流判定，返回 (交易对, 已静默秒数)。
+///
+/// per_symbol=true（上游行为）：任何一个交易对超过 10 秒没有行情就算断流。depth@100ms
+/// 在盘口有变化时每 100ms 推一次，正常情况下每个交易对都不会静默这么久。
+///
+/// per_symbol=false（MDS_DISABLE_DEPTH）：没有 depth 之后，冷门交易对十几秒没有成交、
+/// 买一卖一也没变是常态，按单个交易对判断会反复误报并断开整条连接。此时只在
+/// 所有交易对都超过 10 秒没有行情时才认为连接断流。
+fn find_stale(md: &HashMap<String, i64>, now_sec: i64, per_symbol: bool) -> Option<(String, i64)> {
+    let gap = |last: i64| now_sec - last / 1_000_000;
+    let hit = if per_symbol {
+        md.iter().find(|(_, last)| gap(**last) > 10)
+    } else {
+        md.iter().max_by_key(|(_, last)| **last).filter(|(_, last)| gap(**last) > 10)
+    };
+    hit.map(|(sym, last)| (sym.clone(), gap(*last)))
 }
 
 async fn fetch_and_apply_snapshot(
@@ -812,4 +839,36 @@ fn now_usec() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_micros() as i64
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::find_stale;
+    use std::collections::HashMap;
+
+    fn md(entries: &[(&str, i64)]) -> HashMap<String, i64> {
+        // 值是微秒时间戳
+        entries.iter().map(|(s, sec)| (s.to_string(), sec * 1_000_000)).collect()
+    }
+
+    #[test]
+    fn per_symbol_mode_flags_any_quiet_symbol() {
+        let m = md(&[("btcusdt", 99), ("nearusdt", 85)]);
+        assert_eq!(find_stale(&m, 100, true), Some(("nearusdt".to_string(), 15)));
+        assert_eq!(find_stale(&md(&[("btcusdt", 99), ("nearusdt", 90)]), 100, true), None);
+    }
+
+    #[test]
+    fn connection_mode_ignores_a_quiet_symbol_while_others_flow() {
+        let m = md(&[("btcusdt", 99), ("nearusdt", 40)]);
+        assert_eq!(find_stale(&m, 100, false), None);
+    }
+
+    #[test]
+    fn connection_mode_flags_when_every_symbol_is_quiet() {
+        let m = md(&[("btcusdt", 88), ("nearusdt", 40)]);
+        assert_eq!(find_stale(&m, 100, false), Some(("btcusdt".to_string(), 12)));
+        assert_eq!(find_stale(&md(&[("btcusdt", 90)]), 100, false), None);
+        assert_eq!(find_stale(&HashMap::new(), 100, false), None);
+    }
 }
