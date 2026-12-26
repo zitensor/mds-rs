@@ -85,3 +85,27 @@ pub async fn fetch_nacos_config(
         }
     }
 }
+
+/// [mds-test] 布尔型环境变量开关：值为 1 / true / yes / on（不分大小写）时为真，未设置或其他值为假。
+pub fn env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| flag_value(&v)).unwrap_or(false)
+}
+
+fn flag_value(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+#[cfg(test)]
+mod env_flag_tests {
+    use super::flag_value;
+
+    #[test]
+    fn flag_value_accepts_common_truthy_spellings_only() {
+        for v in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(flag_value(v), "{v:?} should be true");
+        }
+        for v in ["", "0", "false", "no", "off", "2", "enable"] {
+            assert!(!flag_value(v), "{v:?} should be false");
+        }
+    }
+}

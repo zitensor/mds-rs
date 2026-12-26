@@ -228,24 +228,26 @@ impl BinanceOrderBook {
     }
 
     /// Get depth at given level (None = all).
+    ///
+    /// 只格式化需要的前 `level` 档：先截断再转字符串，
+    /// 而不是把整本订单簿都转完再丢掉多余的部分。
     pub fn get_depth(&self, level: Option<usize>) -> (Value, Value) {
-        let bids_vec: Vec<Vec<String>> = self.bids.iter().rev().map(|(p, s)| {
-            vec![p.to_string(), s.clone()]
-        }).collect();
-        let asks_vec: Vec<Vec<String>> = self.asks.iter().map(|(p, s)| {
-            vec![p.to_string(), s.clone()]
-        }).collect();
+        let n = level.unwrap_or(usize::MAX);
+        let bids: Vec<Vec<String>> = self
+            .bids
+            .iter()
+            .rev()
+            .take(n)
+            .map(|(p, s)| vec![p.to_string(), s.clone()])
+            .collect();
+        let asks: Vec<Vec<String>> = self
+            .asks
+            .iter()
+            .take(n)
+            .map(|(p, s)| vec![p.to_string(), s.clone()])
+            .collect();
 
-        let (b, a) = if let Some(lvl) = level {
-            (
-                bids_vec.into_iter().take(lvl).collect::<Vec<_>>(),
-                asks_vec.into_iter().take(lvl).collect::<Vec<_>>(),
-            )
-        } else {
-            (bids_vec, asks_vec)
-        };
-
-        (serde_json::to_value(b).unwrap(), serde_json::to_value(a).unwrap())
+        (serde_json::to_value(bids).unwrap(), serde_json::to_value(asks).unwrap())
     }
 
     fn update_levels_snapshot(&mut self, levels: &[Vec<String>], is_bid: bool) -> Vec<Vec<String>> {
@@ -469,6 +471,29 @@ mod tests {
         let (bids, asks) = b.get_depth(Some(2));
         assert_eq!(bids.as_array().unwrap().len(), 2);
         assert_eq!(asks.as_array().unwrap().len(), 2);
+    }
+
+    /// 截断后的结果必须是全量结果的前缀（顺序、格式都一致）
+    #[test]
+    fn limited_depth_is_prefix_of_full_depth() {
+        let mut b = BinanceOrderBook::new("BTCUSDT");
+        let bids: Vec<(String, String)> = (0..50).map(|i| (format!("{}.50", 1000 - i), format!("0.{:03}", i + 1))).collect();
+        let asks: Vec<(String, String)> = (0..30).map(|i| (format!("{}.25", 1001 + i), format!("1.{:03}", i + 1))).collect();
+        let as_levels = |v: &[(String, String)]| -> Vec<Vec<String>> {
+            v.iter().map(|(p, q)| vec![p.clone(), q.clone()]).collect()
+        };
+        b.partial(&as_levels(&bids), &as_levels(&asks));
+
+        let (full_bids, full_asks) = b.get_depth(None);
+        let (full_bids, full_asks) = (full_bids.as_array().unwrap(), full_asks.as_array().unwrap());
+        assert_eq!(full_bids.len(), 50);
+        assert_eq!(full_asks.len(), 30);
+
+        for n in [0usize, 1, 5, 30, 40, 50, 1000] {
+            let (bids, asks) = b.get_depth(Some(n));
+            assert_eq!(bids.as_array().unwrap()[..], full_bids[..n.min(50)], "bids n={}", n);
+            assert_eq!(asks.as_array().unwrap()[..], full_asks[..n.min(30)], "asks n={}", n);
+        }
     }
 
     /// 攒够 10 条才拉快照，且只拉一次

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
-use crate::config::SUPPORTED_EXCHANGES;
+use crate::config::{env_flag, SUPPORTED_EXCHANGES};
 use crate::exchange::ExchangeContext;
 use crate::server::ws_server::ClientMessage;
 use crate::server::WsServer;
@@ -142,7 +142,13 @@ async fn main() {
     info!("WebSocket server listening on ws://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    // [mds-test] MDS_TCP_NODELAY=1：对客户端连接关闭 Nagle，小报文不再等对端 ACK。不设置时行为不变。
+    if env_flag("MDS_TCP_NODELAY") {
+        info!("MDS_TCP_NODELAY is set: TCP_NODELAY enabled on client connections");
+        axum::serve(listener, app).tcp_nodelay(true).await.unwrap();
+    } else {
+        axum::serve(listener, app).await.unwrap();
+    }
 }
 
 async fn handle_client_message(

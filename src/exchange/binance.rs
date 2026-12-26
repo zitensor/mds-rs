@@ -11,6 +11,7 @@ use super::ExchangeContext;
 use crate::config::*;
 use crate::orderbook::BinanceOrderBook;
 use crate::protocol::{CorrelationID, CorrelationIDSource, TickerData, TradeEntry};
+use crate::subscription::{DepthNeed, FullDepth};
 use crate::ticker_aggregator::TickerEvent;
 
 pub struct BinanceDataService {
@@ -24,6 +25,8 @@ pub struct BinanceDataService {
     depth_prevu: Arc<RwLock<HashMap<String, u64>>>,
     wss_url: String,
     rest_url: String,
+    /// false 时不订阅 depth 流：不拉快照、不维护订单簿，orderBook 类订阅收不到数据
+    depth_enabled: bool,
 }
 
 impl BinanceDataService {
@@ -60,6 +63,24 @@ impl BinanceDataService {
             }
         };
 
+        // [mds-test] 测试用接入点覆盖：两个环境变量都不设置时，行为与上游完全一致。
+        //   MDS_BINANCE_WSS_URL   WS 基地址（不含 /ws/...），例如 wss://fstream.binance.com/market
+        //   MDS_BINANCE_REST_URL  REST 基地址，例如 https://data-api.binance.vision
+        let wss_url = match std::env::var("MDS_BINANCE_WSS_URL") {
+            Ok(base) if !base.is_empty() => format!("{}/ws/binance_md", base.trim_end_matches('/')),
+            _ => wss_url,
+        };
+        let rest_url = match std::env::var("MDS_BINANCE_REST_URL") {
+            Ok(base) if !base.is_empty() => base.trim_end_matches('/').to_string(),
+            _ => rest_url,
+        };
+
+        // [mds-test] MDS_DISABLE_DEPTH=1：只要成交和盘口时关掉订单簿。不设置时行为不变。
+        let depth_enabled = !env_flag("MDS_DISABLE_DEPTH");
+        if !depth_enabled {
+            warn!("MDS_DISABLE_DEPTH is set: depth streams are not subscribed, orderBook subscriptions will receive no data");
+        }
+
         Self {
             ctx: Arc::new(ctx),
             symbols: Arc::new(RwLock::new(Vec::new())),
@@ -71,6 +92,7 @@ impl BinanceDataService {
             depth_prevu: Arc::new(RwLock::new(HashMap::new())),
             wss_url,
             rest_url,
+            depth_enabled,
         }
     }
 
@@ -221,7 +243,9 @@ impl BinanceDataService {
             if product == "futures" {
                 channels.push(format!("{}@ticker", sym_lower));
             }
-            channels.push(format!("{}@depth@100ms", sym_lower));
+            if self.depth_enabled {
+                channels.push(format!("{}@depth@100ms", sym_lower));
+            }
             channels.push(format!("{}@bookTicker", sym_lower));
             channels.push(format!("{}@kline_1m", sym_lower));
 
@@ -379,23 +403,28 @@ impl BinanceDataService {
                 .correlation_id
                 .clone()
                 .unwrap_or_else(|| CorrelationID::new(CorrelationIDSource::BookDiff));
-            let (full_bids, full_asks) = book.get_depth(None);
-            (bids_diff, asks_diff, cid, full_bids, full_asks)
+            // 全量深度只在有订阅者要的时候才算，且只算到它们要的最大档数。
+            // 在更新之后查需求：此后才加入的订阅者，补推的基准盘口已含这次更新。
+            let demand = self.ctx.sub_mgr.depth_demand(sym).await;
+            let full = full_depth_of(book, demand.for_trade());
+            (bids_diff, asks_diff, cid, demand.snapshot, full)
         };
 
-        let (bids_diff, asks_diff, cid, full_bids, full_asks) = payload;
+        let (bids_diff, asks_diff, cid, wants_snapshot, full) = payload;
         // Python 走的是 on_snapshot_diff（orderbook_snapshot 订阅者）
-        self.ctx
-            .sub_mgr
-            .on_snapshot_diff(
-                sym,
-                full_bids.clone(),
-                full_asks.clone(),
-                cid.clone(),
-                exch_ts.clone(),
-                Value::Null,
-            )
-            .await;
+        if let Some(fd) = full.as_ref().filter(|_| wants_snapshot) {
+            self.ctx
+                .sub_mgr
+                .on_snapshot_diff(
+                    sym,
+                    fd.bids.clone(),
+                    fd.asks.clone(),
+                    cid.clone(),
+                    exch_ts.clone(),
+                    Value::Null,
+                )
+                .await;
+        }
         // 同时把 diff 推给常规 DIFF/DEPTH 订阅者
         self.ctx
             .sub_mgr
@@ -406,7 +435,7 @@ impl BinanceDataService {
                 cid,
                 exch_ts,
                 Value::Null,
-                Some((full_bids, full_asks)),
+                full,
             )
             .await;
     }
@@ -449,7 +478,7 @@ impl BinanceDataService {
                 bids_diff: Vec<Vec<String>>,
                 asks_diff: Vec<Vec<String>>,
                 cid: CorrelationID,
-                full_depth: Option<(Value, Value)>,
+                full_depth: Option<FullDepth>,
             },
         }
 
@@ -507,7 +536,8 @@ impl BinanceDataService {
                     .correlation_id
                     .clone()
                     .unwrap_or_else(|| CorrelationID::new(CorrelationIDSource::BookDiff));
-                let full_depth = Some(book.get_depth(None));
+                let need = self.ctx.sub_mgr.depth_demand(sym).await.depth;
+                let full_depth = full_depth_of(book, need);
                 Action::Normal {
                     bids_diff,
                     asks_diff,
@@ -538,9 +568,10 @@ impl BinanceDataService {
                 for a in applied {
                     let bids_val = serde_json::to_value(&a.bids_diff).unwrap();
                     let asks_val = serde_json::to_value(&a.asks_diff).unwrap();
+                    let need = self.ctx.sub_mgr.depth_demand(sym).await.depth;
                     let full_depth = {
                         let books = self.books.read().await;
-                        books.get(sym).map(|b| b.get_depth(None))
+                        books.get(sym).and_then(|b| full_depth_of(b, need))
                     };
                     self.ctx
                         .sub_mgr
@@ -636,9 +667,7 @@ impl BinanceDataService {
             let now_sec = now_usec() / 1_000_000;
             let stale = {
                 let md = self.last_symbol_md_time.read().await;
-                md.iter()
-                    .find(|(_, last)| now_sec - (**last / 1_000_000) > 10)
-                    .map(|(sym, last)| (sym.clone(), now_sec - (*last / 1_000_000)))
+                find_stale(&md, now_sec, self.depth_enabled)
             };
             if let Some((sym, gap)) = stale {
                 warn!("[{}] no market data for more than [{}] seconds, reconnect", sym, gap);
@@ -647,6 +676,24 @@ impl BinanceDataService {
             }
         }
     }
+}
+
+/// 断流判定，返回 (交易对, 已静默秒数)。
+///
+/// per_symbol=true（上游行为）：任何一个交易对超过 10 秒没有行情就算断流。depth@100ms
+/// 在盘口有变化时每 100ms 推一次，正常情况下每个交易对都不会静默这么久。
+///
+/// per_symbol=false（MDS_DISABLE_DEPTH）：没有 depth 之后，冷门交易对十几秒没有成交、
+/// 买一卖一也没变是常态，按单个交易对判断会反复误报并断开整条连接。此时只在
+/// 所有交易对都超过 10 秒没有行情时才认为连接断流。
+fn find_stale(md: &HashMap<String, i64>, now_sec: i64, per_symbol: bool) -> Option<(String, i64)> {
+    let gap = |last: i64| now_sec - last / 1_000_000;
+    let hit = if per_symbol {
+        md.iter().find(|(_, last)| gap(**last) > 10)
+    } else {
+        md.iter().max_by_key(|(_, last)| **last).filter(|(_, last)| gap(**last) > 10)
+    };
+    hit.map(|(sym, last)| (sym.clone(), gap(*last)))
 }
 
 async fn fetch_and_apply_snapshot(
@@ -730,9 +777,10 @@ async fn fetch_and_apply_snapshot(
 
     // 再把回放出来的增量按序推出去
     for r in replayed {
+        let need = sub_mgr.depth_demand(symbol).await.depth;
         let full_depth = {
             let books = books.read().await;
-            books.get(symbol).map(|bk| bk.get_depth(None))
+            books.get(symbol).and_then(|bk| full_depth_of(bk, need))
         };
         sub_mgr
             .on_book_diff(
@@ -746,6 +794,17 @@ async fn fetch_and_apply_snapshot(
             )
             .await;
     }
+}
+
+/// 按订阅者的需求生成全量盘口；没人要就不生成。
+fn full_depth_of(book: &BinanceOrderBook, need: DepthNeed) -> Option<FullDepth> {
+    let levels = match need {
+        DepthNeed::Nothing => return None,
+        DepthNeed::Top(n) => Some(n),
+        DepthNeed::Full => None,
+    };
+    let (bids, asks) = book.get_depth(levels);
+    Some(FullDepth { bids, asks, levels })
 }
 
 fn json_levels(arr: &[Value]) -> Vec<Vec<String>> {
@@ -780,4 +839,36 @@ fn now_usec() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_micros() as i64
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::find_stale;
+    use std::collections::HashMap;
+
+    fn md(entries: &[(&str, i64)]) -> HashMap<String, i64> {
+        // 值是微秒时间戳
+        entries.iter().map(|(s, sec)| (s.to_string(), sec * 1_000_000)).collect()
+    }
+
+    #[test]
+    fn per_symbol_mode_flags_any_quiet_symbol() {
+        let m = md(&[("btcusdt", 99), ("nearusdt", 85)]);
+        assert_eq!(find_stale(&m, 100, true), Some(("nearusdt".to_string(), 15)));
+        assert_eq!(find_stale(&md(&[("btcusdt", 99), ("nearusdt", 90)]), 100, true), None);
+    }
+
+    #[test]
+    fn connection_mode_ignores_a_quiet_symbol_while_others_flow() {
+        let m = md(&[("btcusdt", 99), ("nearusdt", 40)]);
+        assert_eq!(find_stale(&m, 100, false), None);
+    }
+
+    #[test]
+    fn connection_mode_flags_when_every_symbol_is_quiet() {
+        let m = md(&[("btcusdt", 88), ("nearusdt", 40)]);
+        assert_eq!(find_stale(&m, 100, false), Some(("btcusdt".to_string(), 12)));
+        assert_eq!(find_stale(&md(&[("btcusdt", 90)]), 100, false), None);
+        assert_eq!(find_stale(&HashMap::new(), 100, false), None);
+    }
 }
